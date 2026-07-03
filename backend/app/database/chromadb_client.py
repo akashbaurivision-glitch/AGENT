@@ -146,6 +146,19 @@ Status:           READY
             raise RuntimeError(f"Database Core Matrix Initialization Failure: {str(e)}")
 
 
+def get_client() -> ClientAPI:
+    """
+    Returns the initialized ChromaDB client.
+    Used by the RAG pipeline to dynamically discover and search all collections.
+    """
+    if not _initialized or _chroma_client is None:
+        raise RuntimeError(
+            "ChromaDB has not been initialized. Call initialize_database() before requesting the client."
+        )
+
+    return _chroma_client
+
+
 def get_collection(name: str) -> Collection:
     """Creates or fetches a cached collection instance partition.
     Enforces safe execution under concurrent threaded requests.
