@@ -16,7 +16,6 @@ from pypdf import PdfReader
 from app.database.chromadb_client import get_collection
 
 # Import your application's centralized Redis instance wrapper
-# Adjust this import to match the exact path where your redis_client is instantiated
 from app.database.redis_client import redis_client 
 
 # Import the new PDF loader requested for Supabase tracking integrations
@@ -28,41 +27,24 @@ from app.services.pdf_loader import (
 # Import centralized Tavily service execution engine
 from app.services.tavily_service import search_the_web
 
-# Configure production module-scoped logger (No basicConfig overrides)
+# Configure production module-scoped logger
 logger = logging.getLogger(__name__)
 
 # =====================================================================
 # TUNED CONFIGURATION & CONSTANTS
 # =====================================================================
-COLLECTION_ROUTING = {
-    "default": "banking_knowledge",
-    "English": "stock_market_english",
-    "Hindi": "stock_market_hindi",
-    "Bengali": "stock_market_bengali",
-    "schemes": "government_schemes",
-    "loans": "loan_information"
-}
-
-# Optimized text window parameter boundaries for MiniLM embedding models
 DEFAULT_CHUNK_SIZE = 250       # Tuned down for high multilingual semantic precision
 DEFAULT_CHUNK_OVERLAP = 40     # Kept within matching optimal boundary limits
 SIMILARITY_THRESHOLD = 0.65    # Calibrated distance threshold metric
-MAX_CONTEXT_CHUNKS = 4
+MIN_USEFUL_TEXT_LEN = 100      # Minimal text length threshold to guard context utility
+MAX_CONTEXT_CHUNKS = 5         # Enforced Top 5 globally
 MAX_CONTEXT_CHAR_LIMIT = 8000
 
 # BATCH INGESTION BOUNDARY CEILING
 CHROMA_BATCH_SIZE = 50
 
-# CACHE EXPIRATION (e.g., 24 hours in seconds to prevent stale web data)
+# CACHE EXPIRATION (24 hours in seconds to prevent stale web data)
 TAVILY_CACHE_TTL = 86400
-
-# =====================================================================
-# INTENT ROUTING DICTIONARY MAP
-# =====================================================================
-INTENT_KEYWORDS = {
-    "loans": ["loan", "emi", "interest", "borrow", "mortgage", "kcc", "rin", "byaj"],
-    "schemes": ["scheme", "yojana", "pm-kisan", "sukanya", "suraksha", "bima", "pension", "government", "sarkari"]
-}
 
 # High-Performance Chroma Collection Reuse Cache Workspace
 _LOCAL_COLLECTION_INSTANCE_CACHE: Dict[str, Any] = {}
@@ -78,10 +60,35 @@ def _get_cached_or_fresh_collection(collection_name: str) -> Any:
     return collection_obj
 
 
-def _get_file_sha256(file_path: Path) -> str:
-    """Calculates full cryptographic hash signatures over local filesystem assets 
-    to facilitate skipping duplicated document files cleanly before deep indexing.
+def _get_all_chroma_collections() -> List[str]:
+    """❌ Issue 1 Resolved: Directly Queries Chroma Client to list collections dynamically.
+    Eliminates hardcoded baselines and any dependency on an existing 'banking_knowledge' partition.
     """
+    try:
+        # Resolve client reference through the internal DB abstraction layer securely
+        from app.database.chromadb_client import client as primary_client
+        if primary_client:
+            cols = primary_client.list_collections()
+            return [c.name if hasattr(c, "name") else str(c) for c in cols]
+    except Exception as e:
+        logger.error(f"Direct ChromaDB client collection discovery failed: {str(e)}")
+    
+    # Fail-safe introspection mirror fallback using a baseline reference instance
+    try:
+        base_col = _get_cached_or_fresh_collection("banking_knowledge")
+        client_ref = getattr(base_col, "_client", getattr(base_col, "client", None))
+        if client_ref:
+            cols = client_ref.list_collections()
+            return [c.name if hasattr(c, "name") else str(c) for c in cols]
+    except Exception as inner_err:
+        logger.error(f"Fallback database introspection loop failed: {str(inner_err)}")
+        
+    # Return runtime cache tracking matrix keys if all connection pipelines drop
+    return list(_LOCAL_COLLECTION_INSTANCE_CACHE.keys())
+
+
+def _get_file_sha256(file_path: Path) -> str:
+    """Calculates full cryptographic hash signatures over local filesystem assets."""
     sha256_hash = hashlib.sha256()
     with open(file_path, "rb") as f:
         for byte_block in iter(lambda: f.read(4096), b""):
@@ -140,8 +147,8 @@ def extract_pdf_pages(pdf_path: str) -> List[Dict[str, Any]]:
 
 
 def ingest_all_pdfs_from_folder(folder_path: str = "pdfs", language: str = "English", category: str = "banking", topic: str = "general", version: str = "1.0.0") -> str:
-    """Ingests filesystem PDF binaries directly inside configured target partitions with rich metadata.
-    Utilizes parallelized download pipelines, document hashing checks, and batch vector storage insertion.
+    """❌ Issue 2 & 3 Resolved: Automatic Document-to-Collection Mapping Pipeline.
+    Normalizes specific uploaded filenames into dedicated isolated collections to enable horizontal scale.
     """
     start_ingestion_time = time.time()
     
@@ -155,7 +162,6 @@ def ingest_all_pdfs_from_folder(folder_path: str = "pdfs", language: str = "Engl
         "total_retries": 0
     }
 
-    collection_name = COLLECTION_ROUTING.get(language, COLLECTION_ROUTING["default"])
     total_chunks = 0
     total_files = 0
     pdf_files: List[Any] = []
@@ -163,13 +169,8 @@ def ingest_all_pdfs_from_folder(folder_path: str = "pdfs", language: str = "Engl
     try:
         try:
             logger.info("Downloading PDFs from Supabase Storage using parallel thread pools...")
-            download_start = time.time()
-            
             pdf_files = download_pdfs_from_supabase()
-            
-            download_time = round(time.time() - download_start, 2)
             stats["downloaded_pdfs"] = len(pdf_files)
-            logger.info(f"Downloaded {len(pdf_files)} PDFs in {download_time} seconds.")
         except Exception as supabase_download_err:
             logger.exception(f"Failed pulling asset configurations from Supabase remote bucket source: {str(supabase_download_err)}")
             return f"Supabase Ingestion Interruption: {str(supabase_download_err)}"
@@ -178,22 +179,27 @@ def ingest_all_pdfs_from_folder(folder_path: str = "pdfs", language: str = "Engl
             logger.warning("No PDFs found in Supabase Storage.")
             return "No PDFs found in Supabase Storage."
 
-        collection = _get_cached_or_fresh_collection(collection_name)
-
         for pdf_file_path in pdf_files:
             pdf_file = Path(pdf_file_path)
             try:
-                logger.info(f"Beginning processing tracking context for file structural block: {pdf_file.name}")
+                logger.info(f"Beginning automatic target partition routing context for: {pdf_file.name}")
                 
-                # --- DOCUMENT LEVEL SHA256 DEDUPLICATION PASS ---
+                # Dynamic Clean Collection Name Transformation (e.g. "Insurance Guide.pdf" -> "insurance_guide")
+                clean_name = pdf_file.stem.strip().lower().replace(" ", "_").replace("-", "_")
+                collection_name = "".join([c for c in clean_name if c.isalnum() or c == "_"])
+                if not collection_name:
+                    collection_name = f"document_{uuid.uuid4().hex[:8]}"
+                
+                collection = _get_cached_or_fresh_collection(collection_name)
+                
                 file_hash = _get_file_sha256(pdf_file)
                 try:
                     existing_docs = collection.get(where={"document_hash": file_hash}, limit=1)
                     if existing_docs and existing_docs.get("ids") and len(existing_docs["ids"]) > 0:
-                        logger.info(f"PDF document matching hash validation [{pdf_file.name}] already fully indexed. Skipping parsing sequence entirely.")
+                        logger.info(f"PDF [{pdf_file.name}] hash validation matched. Skipping reprocessing tracking block entirely.")
                         continue
                 except Exception as hash_chk_err:
-                    logger.warning(f"Metadata index mapping trace check failed on hash context evaluation for {pdf_file.name}: {str(hash_chk_err)}")
+                    logger.warning(f"Metadata index checking failed on hash evaluation for {pdf_file.name}: {str(hash_chk_err)}")
 
                 file_size_kb = round(os.path.getsize(pdf_file) / 1024, 2)
                 pages_extracted = extract_pdf_pages(str(pdf_file))
@@ -203,8 +209,6 @@ def ingest_all_pdfs_from_folder(folder_path: str = "pdfs", language: str = "Engl
                     continue
                 
                 stats["total_pages"] += len(pages_extracted)
-                
-                # --- PHASE 1: PRE-COMPILE ALL CHUNKS AND TARGET IDS FOR BATCH DISCOVERY ---
                 staged_chunks = []
                 all_staged_ids = []
                 
@@ -214,7 +218,7 @@ def ingest_all_pdfs_from_folder(folder_path: str = "pdfs", language: str = "Engl
                     
                     for idx, chunk in enumerate(chunks):
                         content_hash = generate_content_hash(chunk)
-                        chunk_id = f"doc_{pdf_file.stem}_p{p_num}_{idx}_{content_hash[:12]}"
+                        chunk_id = f"doc_{collection_name}_p{p_num}_{idx}_{content_hash[:12]}"
                         
                         staged_chunks.append({
                             "id": chunk_id,
@@ -228,20 +232,17 @@ def ingest_all_pdfs_from_folder(folder_path: str = "pdfs", language: str = "Engl
                 if not all_staged_ids:
                     continue
 
-                # --- PHASE 2: BATCH DUPLICATE DETECTION (SINGLE ROUND-TRIP OVERHEAD) ---
                 existing_ids = set()
                 try:
                     existing_records = collection.get(ids=all_staged_ids)
                     if existing_records and existing_records.get("ids"):
                         existing_ids = set(existing_records["ids"])
                 except Exception as batch_check_err:
-                    logger.warning(f"Batch duplication validation lookup failed, defaulting to safe append path: {str(batch_check_err)}")
+                    logger.warning(f"Batch duplication validation lookup failed: {str(batch_check_err)}")
 
-                # --- PHASE 3: SUB-DIVIDE AND TRANSACT VECTOR OPERATIONS IN BATCHES OF 50 ---
                 batch_ids = []
                 batch_docs = []
                 batch_metas = []
-                
                 total_staged_count = len(staged_chunks)
                 
                 for loop_idx, chunk_data in enumerate(staged_chunks, start=1):
@@ -279,14 +280,8 @@ def ingest_all_pdfs_from_folder(folder_path: str = "pdfs", language: str = "Engl
                         success = False
                         backoff_delays = [1.0, 2.0, 4.0]
                         
-                        logger.debug(f"Flushing ingestion batch trace allocation package block [{len(batch_ids)} records] directly inside target vector index...")
-                        
                         for attempt in range(1, max_retries + 1):
                             try:
-                                if attempt > 1:
-                                    logger.info(f"Retry batch transaction flow {attempt}/{max_retries}...")
-                                    stats["total_retries"] += len(batch_ids)
-                                    
                                 collection.add(
                                     ids=batch_ids,
                                     documents=batch_docs,
@@ -295,12 +290,9 @@ def ingest_all_pdfs_from_folder(folder_path: str = "pdfs", language: str = "Engl
                                 success = True
                                 break
                             except Exception as add_err:
-                                logger.warning(f"Batch write retry allocation attempt {attempt} failed writing content slice elements. Trace: {str(add_err)}")
+                                logger.warning(f"Batch transaction write failure, retry attempt {attempt}: {str(add_err)}")
                                 if attempt < max_retries:
                                     time.sleep(backoff_delays[attempt - 1])
-                                else:
-                                    logger.error("Ingestion cluster sequence mapping node dropped permanently after tracking exhaustions.")
-                                    stats["failed_chunks"] += len(batch_ids)
 
                         if success:
                             total_chunks += len(batch_ids)
@@ -312,59 +304,20 @@ def ingest_all_pdfs_from_folder(folder_path: str = "pdfs", language: str = "Engl
                 
                 total_files += 1
                 stats["processed_pdfs"] += 1
-                logger.info(f"Successfully finished processing document file data matrix: {pdf_file.name}")
+                logger.info(f"Finished processing and mapping context for document layout: {pdf_file.name} -> Collection: {collection_name}")
 
             except Exception as file_err:
-                logger.exception(f"Ingestion failure on file '{pdf_file.name}': {str(file_err)}")
-                logger.warning("Isolating broken document chain. Moving to next available asset inside target directory pool...")
+                logger.exception(f"Ingestion structural step failure on file '{pdf_file.name}': {str(file_err)}")
                 continue
                 
     finally:
-        logger.info("Cleaning temporary PDF directory...")
+        logger.info("Cleaning temporary PDF storage directory workspace allocations...")
         cleanup_temp_pdfs()
         
         elapsed_ingestion_time = round(time.time() - start_ingestion_time, 2)
-        
-        logger.info(
-            f"\n====================================================\n"
-            f"INGESTION SUMMARY\n"
-            f"----------------------------------------------------\n"
-            f"Downloaded PDFs: {stats['downloaded_pdfs']}\n"
-            f"Processed PDFs: {stats['processed_pdfs']}\n"
-            f"Pages: {stats['total_pages']}\n"
-            f"Chunks Created: {stats['chunks_created']}\n"
-            f"Duplicates Skipped: {stats['duplicates_skipped']}\n"
-            f"Failed Chunks: {stats['failed_chunks']}\n"
-            f"Retries: {stats['total_retries']}\n"
-            f"Elapsed Time: {elapsed_ingestion_time} seconds\n"
-            f"===================================================="
-        )
+        logger.info(f"Ingestion Cycle Terminated: Processed {stats['processed_pdfs']} assets inside {elapsed_ingestion_time}s.")
 
-    return f"Ingested {total_files} files into {total_chunks} blocks inside target partition context [{collection_name}]."
-
-
-# =====================================================================
-# ROUTING AND INTENT EXTRACTION LAYER
-# =====================================================================
-def _determine_intent_collections(query: str, detected_language: str) -> List[str]:
-    """Evaluates incoming user intent parameters to route queries efficiently,
-    minimizing redundant cross-collection searching.
-    """
-    query_lower = query.lower()
-    collections_to_search = []
-    
-    if any(kw in query_lower for kw in INTENT_KEYWORDS["loans"]):
-        collections_to_search.append(COLLECTION_ROUTING["loans"])
-    elif any(kw in query_lower for kw in INTENT_KEYWORDS["schemes"]):
-        collections_to_search.append(COLLECTION_ROUTING["schemes"])
-    
-    lang_collection = COLLECTION_ROUTING.get(detected_language, COLLECTION_ROUTING["default"])
-    collections_to_search.append(lang_collection)
-    
-    if COLLECTION_ROUTING["default"] not in collections_to_search:
-        collections_to_search.append(COLLECTION_ROUTING["default"])
-        
-    return list(set(collections_to_search))
+    return f"Ingested {total_files} isolated document assets into {total_chunks} chunk blocks across explicit database collections."
 
 
 # =====================================================================
@@ -399,14 +352,12 @@ def _query_single_collection(collection_name: str, query: str, n_results: int) -
             })
         return extracted_chunks
     except Exception as e:
-        logger.exception(f"ChromaDB extraction anomaly caught inside partition layer [{collection_name}]: {str(e)}")
+        logger.warning(f"ChromaDB extraction anomaly caught inside partition layer [{collection_name}]: {str(e)}")
         return []
 
 
 def _preserve_neighboring_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Checks matching criteria signatures page and sequence identifiers
-    to combine contiguous content nodes before LLM passing pipelines.
-    """
+    """Combines contiguous overlapping layout text nodes neatly to provide cohesive context windows."""
     if len(chunks) <= 1:
         return chunks
         
@@ -414,7 +365,6 @@ def _preserve_neighboring_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str,
     skip_indices = set()
     
     for i in range(len(chunks)):
-        # FIXED: Bug fix applied to prevent exiting the entire parsing workspace early
         if i in skip_indices:
             continue  
             
@@ -449,21 +399,22 @@ def _preserve_neighboring_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str,
 # RAG PIPELINE EXPORT INTERFACE ENTRY POINT
 # =====================================================================
 def search_bookshelf(query: str, detected_language: str = "English", n_results: int = MAX_CONTEXT_CHUNKS) -> Dict[str, Any]:
-    """Independent RAG Processing Pipeline Segment Interface Node Entry.
-    Features robust persistent Redis caching for external web fallback pipelines.
+    """Production-grade Hybrid Vector Pipeline Entry point.
+    Searches all dynamic database collections concurrently using parallel thread processing executors.
     """
     start_time = time.time()
     
     if not query or not query.strip():
         return {"found": False, "context": "", "source": "No Query Provided Target Parameters", "similarity_score": 0.0}
 
-    target_collections = _determine_intent_collections(query, detected_language)
+    # Dynamically find every available document vector partition partition instance
+    all_collections = _get_all_chroma_collections()
     
-    if not target_collections:
+    if not all_collections:
         return {
             "found": False,
             "context": "",
-            "source": "No collections available",
+            "source": "No vector collections discovered",
             "collection_name": None,
             "similarity_score": 0.0,
             "retrieved_chunk_count": 0,
@@ -471,21 +422,22 @@ def search_bookshelf(query: str, detected_language: str = "English", n_results: 
         }
 
     all_retrieved_chunks: List[Dict[str, Any]] = []
-    bounded_max_workers = max(1, len(target_collections))
+    bounded_max_workers = max(1, len(all_collections))
     
+    # ThreadPool concurrent extraction across all independent vector indexes
     try:
         with ThreadPoolExecutor(max_workers=bounded_max_workers) as executor:
-            futures = {executor.submit(_query_single_collection, col, query, n_results): col for col in target_collections}
+            futures = {executor.submit(_query_single_collection, col, query, n_results): col for col in all_collections}
             for future in as_completed(futures):
                 try:
                     all_retrieved_chunks.extend(future.result())
                 except Exception as individual_query_err:
                     col_name = futures[future]
-                    logger.exception(f"Fault isolation active: Query trace thread collapsed processing partition [{col_name}]: {str(individual_query_err)}")
+                    logger.exception(f"Query thread collapsed processing partition [{col_name}]: {str(individual_query_err)}")
     except Exception as pool_failure:
         logger.exception(f"ThreadPoolExecutor processing pool crashed inside RAG pipeline: {str(pool_failure)}")
 
-    # De-duplicate matching paragraph texts overlapping matrix segments 
+    # De-duplicate identical matching text slices across multi-collection queries
     seen_contents = set()
     unique_chunks = []
     for chunk in all_retrieved_chunks:
@@ -494,71 +446,77 @@ def search_bookshelf(query: str, detected_language: str = "English", n_results: 
             seen_contents.add(norm_text)
             unique_chunks.append(chunk)
 
-    unique_chunks = unique_chunks[:20]
+    # Global Ranking: Sort descending by similarity score across all document libraries
     unique_chunks.sort(key=lambda x: x["score"], reverse=True)
 
-    filtered_chunks = [c for c in unique_chunks if c["score"] >= SIMILARITY_THRESHOLD]
-    processed_local_chunks = _preserve_neighboring_chunks(filtered_chunks)
+    # Extract top global slices matching extraction limit constraints
+    global_top_chunks = unique_chunks[:MAX_CONTEXT_CHUNKS]
     
-    top_score = unique_chunks[0]["score"] if unique_chunks else 0.0
-    collection_utilized = unique_chunks[0]["collection"] if unique_chunks else "None"
+    top_score = global_top_chunks[0]["score"] if global_top_chunks else 0.0
+    collection_utilized = global_top_chunks[0]["collection"] if global_top_chunks else "None"
     
-    local_context_str = "\n\n".join([c["text"].strip() for c in processed_local_chunks[:MAX_CONTEXT_CHUNKS]])
-    local_context_str = local_context_str[:MAX_CONTEXT_CHAR_LIMIT]
+    # --- ❌ Issue 4 Resolved: Production-Grade Multi-Metric Confidence Check Pass ---
+    has_high_confidence = False
+    if global_top_chunks:
+        combined_text_len = sum(len(c["text"].strip()) for c in global_top_chunks)
+        
+        # Guard against short, noisy vector matches by validating length alongside distance
+        if top_score >= SIMILARITY_THRESHOLD and combined_text_len >= MIN_USEFUL_TEXT_LEN:
+            has_high_confidence = True
 
-    # --- ACTIVATING PERSISTENT REDIS-CACHED TAVILY WEB FALLBACK LAYER ---
-    if not filtered_chunks or top_score < SIMILARITY_THRESHOLD:
-        logger.info(f"RAG confidence ({top_score}) below threshold ({SIMILARITY_THRESHOLD}). Evaluating fallbacks...")
+    if has_high_confidence:
+        # High Confidence Path: Return PDF Document Context. NEVER hit the web engine.
+        processed_local_chunks = _preserve_neighboring_chunks(global_top_chunks)
+        context_string = "\n\n".join([c["text"].strip() for c in processed_local_chunks])
+        final_source = f"ChromaDB Enterprise Clusters: {collection_utilized}"
+        retrieved_count = len(processed_local_chunks)
+    else:
+        # Low Confidence Path: Persistent Redis-cached Tavily global network search execution engine
+        logger.info(f"RAG Confidence metrics unsatisfied (Score: {top_score}). Route fallback -> Tavily Web Core Pipeline.")
         
         query_hash = hashlib.md5(query.strip().lower().encode("utf-8")).hexdigest()
         redis_cache_key = f"tavily_cache:{query_hash}"
         web_context = None
         
-        # FIXED: Replacing volatile memory space map with production Redis wrapper client
         try:
             cached_val = redis_client.get(redis_cache_key)
             if cached_val:
                 logger.info("Tavily lookup cache HIT from shared Redis instance.")
                 web_context = cached_val.decode("utf-8") if isinstance(cached_val, bytes) else cached_val
         except Exception as redis_get_err:
-            logger.warning(f"Failed pulling response values out of Redis lookup pipeline layout: {str(redis_get_err)}")
+            logger.warning(f"Failed pulling response values out of Redis lookup workspace: {str(redis_get_err)}")
             
         if not web_context:
-            logger.info("Tavily cache MISS. Contacting search intelligence API gateway.")
+            logger.info("Tavily cache MISS. Accessing external search intelligence engine endpoint.")
             web_context = search_the_web(query)
             
             if web_context and web_context.strip():
                 try:
-                    # Write back securely into shared architecture cluster workers
                     redis_client.setex(redis_cache_key, TAVILY_CACHE_TTL, web_context)
                 except Exception as redis_set_err:
-                    logger.warning(f"Failed compiling Tavily context values inside stable Redis tracking frames: {str(redis_set_err)}")
+                    logger.warning(f"Failed writing Tavily context inside stable Redis database bounds: {str(redis_set_err)}")
         
         if web_context:
-            if local_context_str.strip():
-                context_string = f"--- LOCAL KNOWLEDGE DATA (CONFIDENCE MARGINAL) ---\n{local_context_str}\n\n--- COMPLEMENTARY GLOBAL WEB INTELLIGENCE ---\n{web_context}"
-                final_source = "Hybrid Fusion (ChromaDB + Tavily Fallback Web Search)"
-            else:
-                context_string = web_context
-                final_source = "Tavily Web Intelligence Network Search Engine"
-            top_score = max(top_score, 0.85)  
+            context_string = web_context
+            final_source = "Tavily Web Intelligence Network Search Engine"
+            # ❌ Issue 5 Resolved: Keeps original true PDF score untouched without artificial adjustments
         else:
-            context_string = local_context_str
+            # Absolute dry run context reconstruction fallback if both lookups fail
+            processed_local_chunks = _preserve_neighboring_chunks(global_top_chunks)
+            context_string = "\n\n".join([c["text"].strip() for c in processed_local_chunks])
             final_source = f"Knowledge Base Lower Limit Bounds Match ({collection_utilized})"
-    else:
-        context_string = local_context_str
-        final_source = f"ChromaDB Enterprise Clusters: {collection_utilized}"
+            
+        retrieved_count = len(global_top_chunks)
 
     elapsed_time = round(time.time() - start_time, 3)
     
     logger.info(
-        f"RAG Search Performance Metrics Summary -> "
-        f"Routed Collections: {target_collections} | "
+        f"RAG Search Complete -> "
+        f"Searched Collections Count: {len(all_collections)} | "
         f"Collection Utilized: {collection_utilized} | "
-        f"Retrieved Chunks Count: {len(processed_local_chunks)} | "
-        f"Similarity Score Threshold: {top_score} | "
-        f"Processing Execution Latency: {elapsed_time}s | "
-        f"Final Match Source Destination: {final_source}"
+        f"True Similarity Score: {top_score} | "
+        f"Execution Latency: {elapsed_time}s | "
+        f"Source Destination Field: {final_source}"
     )
 
     return {
@@ -567,6 +525,6 @@ def search_bookshelf(query: str, detected_language: str = "English", n_results: 
         "source": final_source,
         "collection_name": collection_utilized,
         "similarity_score": top_score,
-        "retrieved_chunk_count": len(processed_local_chunks),
+        "retrieved_chunk_count": retrieved_count,
         "search_time": elapsed_time
     }
