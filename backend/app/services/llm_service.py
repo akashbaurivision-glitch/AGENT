@@ -26,7 +26,7 @@ except Exception as e:
 # =====================================================================
 # MODEL CONFIGURATION & CONTEXT CONSTANTS
 # =====================================================================
-MODEL_NAME = "qwen/qwen3-32b"
+MODEL_NAME = "qwen/qwen3.6-27b"
 TEMPERATURE = 0.3
 MAX_TOKENS = 1000
 TOP_P = 0.9
