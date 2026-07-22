@@ -190,7 +190,7 @@ def health_check():
         "whisper": whisper_service.health_check(),
         "llm": {
             "provider": "Groq",
-            "model": "qwen/qwen3-32b",
+            "model": "qwen/qwen3.6-27b",
             "status": "healthy"
         },
         "timestamp": datetime.now(timezone.utc).isoformat()
